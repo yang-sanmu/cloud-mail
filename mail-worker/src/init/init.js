@@ -38,6 +38,14 @@ const dbInit = {
 		} catch (e) {
 			console.warn(`sql skip:${e.message}`);
 		}
+
+		try {
+			await c.env.db.prepare(`ALTER TABLE email ADD COLUMN recipient_headers TEXT NOT NULL DEFAULT '';`).run();
+		} catch (e) {
+			console.warn(`sql skip:${e.message}`);
+		}
+
+		await c.env.db.prepare(`CREATE INDEX IF NOT EXISTS idx_email_to_type_del_id ON email(to_email COLLATE NOCASE, type, is_del, email_id DESC)`).run();
 	},
 
 	async v3_5DB(c) {

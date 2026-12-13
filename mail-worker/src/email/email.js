@@ -14,6 +14,35 @@ import aiService from '../service/ai-service';
 import webhookService from '../service/webhook-service';
 import { notifyMailWs } from '../websocket/notify';
 
+function extractRecipientHeaders(headers) {
+	if (!Array.isArray(headers)) {
+		return '';
+	}
+	const keep = new Set([
+		'to',
+		'sender',
+		'return-path',
+		'delivered-to',
+		'x-original-to',
+		'x-forwarded-to',
+		'x-envelope-from',
+		'authentication-results',
+		'arc-authentication-results',
+		'received-spf',
+		'x-icloud-hme'
+	]);
+	const lines = [];
+	for (const h of headers) {
+		const key = String(h?.key || '').toLowerCase();
+		const val = String(h?.value || '').trim();
+		if (!key || !val || !keep.has(key)) {
+			continue;
+		}
+		lines.push(`${h.originalKey || key}: ${val}`);
+	}
+	return lines.join('\n').slice(0, 8192);
+}
+
 export async function email(message, env, ctx) {
 
 	try {
@@ -121,6 +150,7 @@ export async function email(message, env, ctx) {
 			cc: email.cc ? JSON.stringify(email.cc) : '[]',
 			bcc: email.bcc ? JSON.stringify(email.bcc) : '[]',
 			recipient: JSON.stringify(email.to),
+			recipientHeaders: extractRecipientHeaders(email.headers),
 			inReplyTo: email.inReplyTo,
 			relation: email.references,
 			messageId: email.messageId,

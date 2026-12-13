@@ -1,7 +1,7 @@
 import BizError from '../error/biz-error';
 import orm from '../entity/orm';
 import { v4 as uuidv4 } from 'uuid';
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, sql } from 'drizzle-orm';
 import saltHashUtils from '../utils/crypto-utils';
 import cryptoUtils from '../utils/crypto-utils';
 import emailUtils from '../utils/email-utils';
@@ -19,7 +19,7 @@ const publicService = {
 
 	async emailList(c, params) {
 
-		let { toEmail, content, subject, sendName, sendEmail, timeSort, num, size, type , isDel } = params
+		let { toEmail, content, subject, sendName, sendEmail, startTime, timeSort, num, size, type, isDel } = params
 
 		const query = orm(c).select({
 				emailId: email.emailId,
@@ -28,6 +28,8 @@ const publicService = {
 				subject: email.subject,
 				toEmail: email.toEmail,
 				toName: email.toName,
+				recipient: email.recipient,
+				recipientHeaders: email.recipientHeaders,
 				type: email.type,
 				createTime: email.createTime,
 				content: email.content,
@@ -51,7 +53,19 @@ const publicService = {
 		let conditions = []
 
 		if (toEmail) {
-			conditions.push(sql`${email.toEmail} COLLATE NOCASE LIKE ${toEmail}`)
+			conditions.push(/[%_]/.test(toEmail)
+				? sql`${email.toEmail} COLLATE NOCASE LIKE ${toEmail}`
+				: sql`${email.toEmail} COLLATE NOCASE = ${toEmail}`)
+		}
+
+		if (startTime != null && startTime !== '') {
+			// D1 CURRENT_TIMESTAMP 使用 UTC，保持列原样以便使用时间索引。
+			const iso = typeof startTime === 'string' ? startTime.replace(' ', 'T') + 'Z' : ''
+			const date = new Date(iso)
+			if (isNaN(date.getTime()) || date.toISOString().replace('T', ' ').slice(0, 19) !== startTime) {
+				throw new BizError('startTime must be UTC YYYY-MM-DD HH:mm:ss', 400)
+			}
+			conditions.push(gte(email.createTime, startTime))
 		}
 
 		if (sendEmail) {

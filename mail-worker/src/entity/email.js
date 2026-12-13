@@ -14,6 +14,7 @@ export const email = sqliteTable('email', {
 	cc: text('cc').default('[]'),
 	bcc: text('bcc').default('[]'),
 	recipient: text('recipient'),
+	recipientHeaders: text('recipient_headers').default('').notNull(),
 	toEmail: text('to_email').default('').notNull(),
 	toName: text('to_name').default('').notNull(),
 	inReplyTo: text('in_reply_to').default(''),
