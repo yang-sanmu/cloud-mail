@@ -43,6 +43,36 @@ function extractRecipientHeaders(headers) {
 	return lines.join('\n').slice(0, 8192);
 }
 
+const SILENT_DROP_OPENAI_SUBJECTS = new Set([
+	'new sign-in to your openai account',
+	'your multi-factor authentication settings have been changed'
+]);
+
+export function shouldSilentDrop(fromAddress, subject, toEmail, env = {}) {
+	if (env?.silent_drop_openai_noise === false || env?.silent_drop_openai_noise === 'false') {
+		return false;
+	}
+	const admin = String(env?.admin || '').trim().toLowerCase();
+	const recipient = String(toEmail || '').trim().toLowerCase();
+	if (admin && recipient === admin) {
+		return false;
+	}
+	const fromLower = String(fromAddress || '').trim().toLowerCase();
+	if (!fromLower) {
+		return false;
+	}
+	// OpenAI 营销/引导邮件域（含直投及 Apple Hide My Email 改写后的发件人）
+	if (fromLower.endsWith('@email.openai.com') || /_at_email_openai_com_[^@]+@icloud\.com$/.test(fromLower)) {
+		return true;
+	}
+	// OpenAI 登录/2FA 变更后的纯通知邮件（不含验证码），静默丢弃避免上游退信触发转发停用
+	const subjectLower = String(subject || '').trim().toLowerCase();
+	if (fromLower.includes('openai') && SILENT_DROP_OPENAI_SUBJECTS.has(subjectLower)) {
+		return true;
+	}
+	return false;
+}
+
 export async function email(message, env, ctx) {
 
 	try {
@@ -92,6 +122,11 @@ export async function email(message, env, ctx) {
 			return;
 		}
 
+		const fromAddress = email.from?.address || '';
+		if (shouldSilentDrop(fromAddress, email.subject, message.to, env)) {
+			return;
+		}
+
 		let account = await accountService.selectByEmailIncludeDel({ env: env }, message.to);
 
 		if (!account) {
@@ -135,7 +170,9 @@ export async function email(message, env, ctx) {
 
 		const toName = email.to.find(item => item.address === message.to)?.name || '';
 		const code = await aiService.extractCode({ env }, email, { aiCode, aiCodeFilter });
-		const fromAddress = email.from?.address || '';
+		const finalStatus = account ? emailConst.status.RECEIVE : emailConst.status.NOONE;
+		// 仅附件需要先取得 emailId，再上传并公开邮件。
+		const hasAttachments = email.attachments.length > 0;
 
 		const params = {
 			toEmail: message.to,
@@ -156,8 +193,8 @@ export async function email(message, env, ctx) {
 			messageId: email.messageId,
 			userId: account ? account.userId : 0,
 			accountId: account ? account.accountId : 0,
-			isDel: isDel.DELETE,
-			status: emailConst.status.SAVING
+			isDel: hasAttachments ? isDel.DELETE : isDel.NORMAL,
+			status: hasAttachments ? emailConst.status.SAVING : finalStatus
 		};
 
 		const attachments = [];
@@ -175,21 +212,20 @@ export async function email(message, env, ctx) {
 
 		let emailRow = await emailService.receive({ env }, params, cidAttachments, r2Domain);
 
-		attachments.forEach(attachment => {
-			attachment.emailId = emailRow.emailId;
-			attachment.userId = emailRow.userId;
-			attachment.accountId = emailRow.accountId;
-		});
+		if (hasAttachments) {
+			attachments.forEach(attachment => {
+				attachment.emailId = emailRow.emailId;
+				attachment.userId = emailRow.userId;
+				attachment.accountId = emailRow.accountId;
+			});
 
-		try {
-			if (attachments.length > 0) {
+			try {
 				await attService.addAtt({ env }, attachments);
+			} catch (e) {
+				console.error(e);
 			}
-		} catch (e) {
-			console.error(e);
+			emailRow = await emailService.completeReceive({ env }, finalStatus, emailRow.emailId);
 		}
-
-		emailRow = await emailService.completeReceive({ env }, account ? emailConst.status.RECEIVE : emailConst.status.NOONE, emailRow.emailId);
 
 		// 有账号才推个人收件箱；无人收件（无 account / userId=0）只推全部邮件。
 		notifyMailWs(env, ctx, emailRow);

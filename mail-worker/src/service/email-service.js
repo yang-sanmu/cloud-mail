@@ -29,6 +29,15 @@ import verifyUtils from '../utils/verify-utils';
 import { notifyMailWsFromContext } from '../websocket/notify';
 import proxyService from './proxy-service';
 
+// SQLite 不能从绑定参数 user_id = ? 推断部分索引条件，需显式写出同一谓词。
+// 管理员查询无人收件 (user_id = 0) 或混合 ID 时保留原来的范围。
+function ownerFilter(ids) {
+	const many = Array.isArray(ids);
+	const match = many ? inArray(email.userId, ids) : eq(email.userId, ids);
+	const owned = many ? ids.every(id => id > 0) : ids > 0;
+	return owned ? and(match, sql`${email.userId} > 0`) : match;
+}
+
 const emailService = {
 
 	async list(c, params, userId) {
@@ -148,7 +157,7 @@ const emailService = {
 			userId: email.userId,
 		}).from(email).where(
 			and(
-				eq(email.userId, userId),
+				ownerFilter(userId),
 				eq(email.type, type),
 				eq(email.isDel, isDel.NORMAL),
 				allReceive ? undefined : eq(email.accountId, accountId)
@@ -198,18 +207,18 @@ const emailService = {
 		if (!startDate && !endDate) return null;
 		const parts = [];
 		if (userId) parts.push(sql`e.user_id = ${userId}`);
+		if (userId > 0) parts.push(sql`e.user_id > 0`);
 		if (startDate) parts.push(sql`e.create_time >= ${startDate}`);
 		if (endDate) parts.push(sql`e.create_time <= ${endDate}`);
 		return sql`${email.emailId} IN (SELECT e.email_id FROM email AS e WHERE ${sql.join(parts, sql` AND `)})`;
 	},
 
-	// 两个地址分别扫描各自的索引；UNION 去重，避免同时命中时重复计数。
-	// 显式指定索引，避免 D1 为 UNION 合并排序而改用表扫描。
+	// 收件人命中联合索引，发件人搜索保留通用回退；UNION 去重，避免同时命中时重复计数。
 	emailAddressCondition(pattern) {
 		return sql`${email.emailId} IN (
-			SELECT e.email_id FROM email AS e INDEXED BY idx_email_to_email_nocase WHERE e.to_email COLLATE NOCASE LIKE ${pattern}
+			SELECT e.email_id FROM email AS e INDEXED BY idx_email_to_type_del_id WHERE e.to_email COLLATE NOCASE LIKE ${pattern}
 			UNION
-			SELECT e.email_id FROM email AS e INDEXED BY idx_email_send_email_nocase WHERE e.send_email COLLATE NOCASE LIKE ${pattern}
+			SELECT e.email_id FROM email AS e WHERE e.send_email COLLATE NOCASE LIKE ${pattern}
 		)`;
 	},
 
@@ -227,7 +236,7 @@ const emailService = {
 		endDate,
 	}) {
 		const conditions = [
-			eq(email.userId, userId),
+			ownerFilter(userId),
 			eq(email.type, type),
 			eq(email.isDel, isDel.NORMAL),
 			eq(account.isDel, isDel.NORMAL),
@@ -1215,7 +1224,7 @@ const emailService = {
 			.where(
 				and(
 					gt(email.emailId, emailId),
-					eq(email.userId, userId),
+					ownerFilter(userId),
 					eq(email.isDel, isDel.NORMAL),
 					eq(account.isDel, isDel.NORMAL),
 					allReceive ? undefined : eq(email.accountId, accountId),
@@ -1241,7 +1250,7 @@ const emailService = {
 
 	async physicsDeleteUserIds(c, userIds) {
 		await attService.removeByUserIds(c, userIds);
-		await orm(c).delete(email).where(inArray(email.userId, userIds)).run();
+		await orm(c).delete(email).where(ownerFilter(userIds)).run();
 	},
 
 	updateEmailStatus(c, params) {
@@ -1260,7 +1269,7 @@ const emailService = {
 			})
 			.from(email)
 			.where(and(
-				inArray(email.userId, userIds),
+				ownerFilter(userIds),
 				eq(email.type, type),
 				eq(email.isDel, del),
 				ne(email.status, emailConst.status.SAVING),
@@ -1391,7 +1400,7 @@ const emailService = {
 	},
 
 	async restoreByUserId(c, userId) {
-		await orm(c).update(email).set({ isDel: isDel.NORMAL }).where(eq(email.userId, userId)).run();
+		await orm(c).update(email).set({ isDel: isDel.NORMAL }).where(ownerFilter(userId)).run();
 	},
 
 	async completeReceive(c, status, emailId) {
@@ -1402,17 +1411,15 @@ const emailService = {
 	},
 
 	async completeReceiveAll(c) {
-		// 用 EXISTS 走 status=6 部分索引 + account 主键；避免 IN (SELECT account_id FROM account) 触发全盘扫描
+		// 只恢复已停滞的收件，避开仍在上传的附件，不触碰正常删除的邮件。
 		await c.env.db.prepare(
-			`UPDATE email
-			 SET status = ${emailConst.status.RECEIVE}
+			`UPDATE email INDEXED BY idx_email_saving_account
+			 SET is_del = ${isDel.NORMAL},
+			     status = CASE WHEN EXISTS (SELECT 1 FROM account WHERE account.account_id = email.account_id)
+			                   THEN ${emailConst.status.RECEIVE} ELSE ${emailConst.status.NOONE} END
 			 WHERE status = ${emailConst.status.SAVING}
-			   AND EXISTS (SELECT 1 FROM account WHERE account.account_id = email.account_id)`
-		).run();
-		await c.env.db.prepare(
-			`UPDATE email
-			 SET status = ${emailConst.status.NOONE}
-			 WHERE status = ${emailConst.status.SAVING}`
+			   AND type = ${emailConst.type.RECEIVE}
+			   AND create_time < datetime('now', '-10 minutes')`
 		).run();
 	},
 
