@@ -59,3 +59,29 @@ it('keeps LIKE wildcards and includes the UTC lower bound', async () => {
 it('rejects invalid dates instead of silently dropping the time filter', async () => {
 	await expect(list({ startTime: '2026-02-30 12:00:00' })).rejects.toMatchObject({ code: 400 });
 });
+
+it('supports keyset pagination via afterEmailId and metadata-only includeBody=false', async () => {
+	db.exec(`UPDATE email SET content = '<p>heavy html</p>', text = 'plain text body'`);
+	const rows = await list({ afterEmailId: 1, includeBody: false, timeSort: 'asc', size: 10 });
+	expect(rows.map(row => row.emailId)).toEqual([2, 3]);
+	expect(plan).toContain('idx_email_type_id');
+	expect(plan).not.toContain('TEMP B-TREE');
+	expect(rows[0]).not.toHaveProperty('content');
+	expect(rows[0]).not.toHaveProperty('text');
+	expect(rows[0]).toHaveProperty('toEmail', 'box-1@example.test');
+	expect(rows[0]).toHaveProperty('createTime', '2026-12-12 00:00:00');
+
+	const fullRows = await list({ afterEmailId: 2, timeSort: 'asc', size: 10 });
+	expect(fullRows.map(row => row.emailId)).toEqual([3]);
+	expect(fullRows[0].content).toBe('<p>heavy html</p>');
+	expect(fullRows[0].text).toBe('plain text body');
+});
+
+it('rejects invalid afterEmailId values with 400', async () => {
+	await expect(list({ afterEmailId: -1 })).rejects.toMatchObject({ code: 400 });
+	await expect(list({ afterEmailId: 'abc' })).rejects.toMatchObject({ code: 400 });
+	await expect(list({ afterEmailId: '   ' })).rejects.toMatchObject({ code: 400 });
+	await expect(list({ afterEmailId: [] })).rejects.toMatchObject({ code: 400 });
+	await expect(list({ afterEmailId: 1.5 })).rejects.toMatchObject({ code: 400 });
+	await expect(list({ afterEmailId: true })).rejects.toMatchObject({ code: 400 });
+});

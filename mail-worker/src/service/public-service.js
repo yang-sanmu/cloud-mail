@@ -1,7 +1,7 @@
 import BizError from '../error/biz-error';
 import orm from '../entity/orm';
 import { v4 as uuidv4 } from 'uuid';
-import { and, asc, desc, eq, gte, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, sql } from 'drizzle-orm';
 import saltHashUtils from '../utils/crypto-utils';
 import cryptoUtils from '../utils/crypto-utils';
 import emailUtils from '../utils/email-utils';
@@ -19,23 +19,27 @@ const publicService = {
 
 	async emailList(c, params) {
 
-		let { toEmail, content, subject, sendName, sendEmail, startTime, timeSort, num, size, type, isDel } = params
+		let { toEmail, content, subject, sendName, sendEmail, startTime, afterEmailId, includeBody, timeSort, num, size, type, isDel } = params
 
-		const query = orm(c).select({
-				emailId: email.emailId,
-				sendEmail: email.sendEmail,
-				sendName: email.name,
-				subject: email.subject,
-				toEmail: email.toEmail,
-				toName: email.toName,
-				recipient: email.recipient,
-				recipientHeaders: email.recipientHeaders,
-				type: email.type,
-				createTime: email.createTime,
-				content: email.content,
-				text: email.text,
-				isDel: email.isDel,
-		}).from(email)
+		const skipBody = includeBody === false || includeBody === 'false' || includeBody === 0 || includeBody === '0';
+		const selectCols = {
+			emailId: email.emailId,
+			sendEmail: email.sendEmail,
+			sendName: email.name,
+			subject: email.subject,
+			toEmail: email.toEmail,
+			toName: email.toName,
+			recipient: email.recipient,
+			recipientHeaders: email.recipientHeaders,
+			type: email.type,
+			createTime: email.createTime,
+			isDel: email.isDel,
+		};
+		if (!skipBody) {
+			selectCols.content = email.content;
+			selectCols.text = email.text;
+		}
+		const query = orm(c).select(selectCols).from(email)
 
 		if (!size) {
 			size = 20
@@ -66,6 +70,15 @@ const publicService = {
 				throw new BizError('startTime must be UTC YYYY-MM-DD HH:mm:ss', 400)
 			}
 			conditions.push(gte(email.createTime, startTime))
+		}
+
+		if (afterEmailId != null && afterEmailId !== '') {
+			const isValidType = typeof afterEmailId === 'number' || (typeof afterEmailId === 'string' && /^\d+$/.test(afterEmailId.trim()));
+			const parsedAfterId = Number(afterEmailId);
+			if (!isValidType || !Number.isSafeInteger(parsedAfterId) || parsedAfterId < 0) {
+				throw new BizError('afterEmailId must be a non-negative integer', 400);
+			}
+			conditions.push(gt(email.emailId, parsedAfterId));
 		}
 
 		if (sendEmail) {
