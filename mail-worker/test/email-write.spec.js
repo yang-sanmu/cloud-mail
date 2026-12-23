@@ -8,6 +8,8 @@ import settingService from '../src/service/setting-service';
 import attService from '../src/service/att-service';
 import accountService from '../src/service/account-service';
 import userService from '../src/service/user-service';
+import { verifyCachedPublicToken, invalidatePublicKeyCache } from '../src/lib/public-key-cache';
+import { notifyMailWs } from '../src/websocket/notify';
 
 // Use the D1 simulator bundled with the project's Wrangler, without a remote binding.
 const require = createRequire(import.meta.url);
@@ -63,8 +65,10 @@ async function deliver(attachment = false, opts = {}) {
 
 it('matches the fresh schema after reversible, repeatable migrations and slashes insert+delete writes', async () => {
 	const fresh = await indexes();
-	expect(fresh).toHaveLength(8);
+	expect(fresh).toHaveLength(6);
 	await run("INSERT INTO email(user_id,account_id,status,subject) VALUES(0,0,7,'keep')");
+	await migrate('rollback', '0003_drop_redundant_email_indexes.sql');
+	expect(await indexes()).toHaveLength(8);
 	await migrate('rollback', '0002_drop_unused_email_indexes.sql');
 	expect(await indexes()).toHaveLength(13);
 	await migrate('rollback', '0001_email_write_indexes.sql');
@@ -75,10 +79,11 @@ it('matches the fresh schema after reversible, repeatable migrations and slashes
 	expect(pending.meta.rows_written + finish.meta.rows_written).toBe(21);
 	await migrate('migrations', '0001_email_write_indexes.sql');
 	await migrate('migrations', '0002_drop_unused_email_indexes.sql');
-	await migrate('migrations', '0002_drop_unused_email_indexes.sql');
+	await migrate('migrations', '0003_drop_redundant_email_indexes.sql');
+	await migrate('migrations', '0003_drop_redundant_email_indexes.sql');
 	expect(await indexes()).toEqual(fresh);
 	const saved = await run(insert, 7, 0);
-	expect(saved.meta.rows_written).toBe(6);
+	expect(saved.meta.rows_written).toBe(4);
 	const removed = await run('DELETE FROM email WHERE email_id=?', saved.results[0].email_id);
 	expect(removed.meta.rows_written).toBe(1);
 	expect(await rows("SELECT subject FROM email WHERE subject='keep'")).toEqual([{ subject: 'keep' }]);
@@ -89,7 +94,13 @@ it('silently drops OpenAI marketing and non-OTP notifications without rejecting 
 		{ from: 'noreply@email.openai.com', subject: 'Your personal coach is just one chat away' },
 		{ from: 'noreply_at_email_openai_com_abc123@icloud.com', subject: 'Welcome to ChatGPT' },
 		{ from: 'noreply@tm.openai.com', subject: 'New sign-in to your OpenAI account' },
-		{ from: 'noreply_at_tm_openai_com_xyz789@icloud.com', subject: 'Your multi-factor authentication settings have been changed' }
+		{ from: 'noreply_at_tm_openai_com_xyz789@icloud.com', subject: 'Your multi-factor authentication settings have been changed' },
+		{ from: 'noreply_at_tm1_openai_com_5qfg9rd@icloud.com', subject: 'Your ChatGPT email address was changed' },
+		{ from: 'noreply_at_tm_openai_com_5qfg9rd@icloud.com', subject: 'You can’t change your email yet' },
+		{ from: 'noreply@tm.openai.com', subject: "You can't reset your password yet" },
+		{ from: 'noreply@tm.openai.com', subject: 'A new security key or passkey was added to your account' },
+		{ from: 'noreply@tm.openai.com', subject: 'Пароль добавлен' },
+		{ from: 'noreply@tm.openai.com', subject: '[Task Update] 每五小时打招呼' }
 	];
 	for (const item of cases) {
 		const { setReject } = await deliver(false, item);
@@ -97,16 +108,30 @@ it('silently drops OpenAI marketing and non-OTP notifications without rejecting 
 	}
 	expect(await rows('SELECT count(*) AS n FROM email')).toEqual([{ n: 0 }]);
 
-	// OTP, non-OpenAI, admin mailbox, and disabled-toggle mails must still be stored.
-	await deliver(false, { from: 'noreply@tm.openai.com', subject: 'Your temporary ChatGPT login code' });
-	await deliver(false, { from: 'noreply@apple.com', subject: '验证你的电子邮件地址' });
-	await deliver(false, { from: 'noreply@email.openai.com', to: ctx.env.admin, subject: 'Welcome to ChatGPT' });
-	await deliver(false, {
-		from: 'noreply@tm.openai.com',
-		subject: 'New sign-in to your OpenAI account',
-		env: { silent_drop_openai_noise: false }
-	});
-	expect(await rows('SELECT count(*) AS n FROM email')).toEqual([{ n: 4 }]);
+	// OTP (multilingual), ban notices, Plus confirmations, non-OpenAI, admin mailbox, and disabled-toggle mails must still be stored.
+	const keepCases = [
+		{ from: 'noreply@tm.openai.com', subject: 'Your temporary ChatGPT login code' },
+		{ from: 'noreply@tm.openai.com', subject: 'Your OpenAI code is 654321' },
+		{ from: 'noreply@tm.openai.com', subject: 'ChatGPT 用の一時ログインコード' },
+		{ from: 'noreply@tm.openai.com', subject: 'Ваш временный код входа в ChatGPT' },
+		{ from: 'noreply@tm.openai.com', subject: '你的临时 ChatGPT 登录代码' },
+		{ from: 'noreply_at_tm_openai_com_kcf126a@icloud.com', subject: 'رمز التحقق المؤقت الخاص بك لتطبيق ChatGPT' },
+		{ from: 'trustandsafety@openai.com', subject: 'OpenAI - Access Deactivated [C-123456]' },
+		{ from: 'noreply@tm.openai.com', subject: 'ChatGPT - Your new plan' },
+		{ from: 'noreply@tm.openai.com', subject: 'ChatGPT: seu novo plano' },
+		{ from: 'noreply@apple.com', subject: '验证你的电子邮件地址' },
+		{ from: 'support@digitalocean.com', subject: 'Your New Droplet: vpn-01' },
+		{ from: 'noreply@email.openai.com', to: ctx.env.admin, subject: 'Welcome to ChatGPT' },
+		{
+			from: 'noreply@tm.openai.com',
+			subject: 'New sign-in to your OpenAI account',
+			env: { silent_drop_openai_noise: false }
+		}
+	];
+	for (const item of keepCases) {
+		await deliver(false, item);
+	}
+	expect(await rows('SELECT count(*) AS n FROM email')).toEqual([{ n: keepCases.length }]);
 });
 
 it.each([false, true])('publishes a plain message in the initial insert (owned=%s)', async owned => {
@@ -177,4 +202,46 @@ it('cleans expired messages without deleting fresh ones', async () => {
 	await emailService.autoClean(ctx);
 	expect(await rows("SELECT count(*) AS n FROM email WHERE create_time > '2025-01-01'")).toEqual([{ n: 1 }]);
 	expect(await rows('SELECT count(*) AS n FROM email')).toEqual([{ n: 1 }]);
+});
+
+it('caches setting and public token per KV namespace without leaking mutations and respects ws_notify=false', async () => {
+	vi.restoreAllMocks();
+	const kvGet = vi.fn(async (key) => {
+		if (key === 'setting:') {
+			return {
+				version: 300,
+				resendTokens: { 'example.test': 're_secret_1234567890' },
+				secretKey: 'turnstile_secret_abcdef',
+				emailPrefixFilter: '',
+				autoRefresh: 2
+			};
+		}
+		if (key === 'public_key:') {
+			return 'tok-v1';
+		}
+		return null;
+	});
+	const kv = { get: kvGet };
+	const env = { kv, domain: ['example.test'] };
+
+	const s1 = await settingService.query({ env });
+	s1.secretKey = 'mutated';
+	s1.resendTokens['example.test'] = 'mutated';
+	const s2 = await settingService.query({ env });
+	expect(s2.secretKey).toBe('turnstile_secret_abcdef');
+	expect(s2.resendTokens['example.test']).toBe('re_secret_1234567890');
+	expect(kvGet).toHaveBeenCalledTimes(1);
+
+	expect(await verifyCachedPublicToken(kv, 'tok-v1')).toBe(true);
+	expect(await verifyCachedPublicToken(kv, 'tok-v1')).toBe(true);
+	expect(await verifyCachedPublicToken(kv, 'wrong')).toBe(false);
+	expect(kvGet).toHaveBeenCalledTimes(2);
+	invalidatePublicKeyCache(kv);
+	expect(await verifyCachedPublicToken(kv, 'tok-v1')).toBe(true);
+	expect(kvGet).toHaveBeenCalledTimes(3);
+
+	const notifySpy = vi.fn().mockResolvedValue();
+	const wsEnv = { ws: { getByName: () => ({ notify: notifySpy }) }, ws_notify: false };
+	notifyMailWs(wsEnv, null, { emailId: 1, accountId: 0, userId: 0 });
+	expect(notifySpy).not.toHaveBeenCalled();
 });

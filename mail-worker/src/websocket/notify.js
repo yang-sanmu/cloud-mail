@@ -5,7 +5,7 @@ export const ALL_EMAIL_HUB = 'all-email';
 // 无人收件时 userId 为 0，没有个人收件箱，只推全部邮件。
 // 失败不影响收信，用 waitUntil 挂到当前 Worker 生命周期。
 export function notifyMailWs(env, ctx, emailRow) {
-	if (!env?.ws) {
+	if (!env?.ws || env.ws_notify === false || env.ws_notify === 'false') {
 		return;
 	}
 

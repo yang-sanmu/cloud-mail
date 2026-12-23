@@ -12,6 +12,21 @@ import userContext from '../security/user-context';
 import domainUtils from '../utils/domain-uitls';
 import { dbInit } from '../init/init';
 
+const SETTING_CACHE_TTL_MS = 60_000;
+const settingIsolateCache = new WeakMap(); // kv -> { data, expiresAt }
+
+function cloneSetting(settingRow) {
+	if (!settingRow || typeof settingRow !== 'object') {
+		return settingRow;
+	}
+	return {
+		...settingRow,
+		resendTokens: settingRow.resendTokens && typeof settingRow.resendTokens === 'object'
+			? { ...settingRow.resendTokens }
+			: {}
+	};
+}
+
 const settingService = {
 
 	async refresh(c) {
@@ -20,6 +35,12 @@ const settingService = {
 		settingRow.r2Domain = '';
 		settingRow.version = constant.SETTING_VERSION;
 		await c.env.kv.put(KvConst.SETTING, JSON.stringify(settingRow));
+		if (c.env?.kv) {
+			settingIsolateCache.set(c.env.kv, {
+				data: cloneSetting(settingRow),
+				expiresAt: Date.now() + SETTING_CACHE_TTL_MS
+			});
+		}
 		return this.load(c, settingRow);
 	},
 
@@ -30,11 +51,26 @@ const settingService = {
 			return current;
 		}
 
+		const kv = c.env?.kv;
+		if (kv) {
+			const cached = settingIsolateCache.get(kv);
+			if (cached && cached.expiresAt > Date.now() && cached.data?.version === constant.SETTING_VERSION) {
+				return this.load(c, cloneSetting(cached.data));
+			}
+		}
+
 		const setting = await c.env.kv.get(KvConst.SETTING, { type: 'json' });
 
 		if (setting?.version !== constant.SETTING_VERSION) {
 			await dbInit.init(c);
 			return this.refresh(c);
+		}
+
+		if (kv) {
+			settingIsolateCache.set(kv, {
+				data: cloneSetting(setting),
+				expiresAt: Date.now() + SETTING_CACHE_TTL_MS
+			});
 		}
 
 		return this.load(c, setting);

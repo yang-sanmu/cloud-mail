@@ -31,13 +31,16 @@ npx --no-install wrangler d1 migrations apply mail --remote
 
 无附件收件直接以可见状态入库。有附件的邮件保留两个步骤。每小时检查超过 10 分钟仍为保存中的收件。已经结束保存但处于删除状态的邮件不会被恢复，自动清理仍按原保留期限执行。
 
-`0002_drop_unused_email_indexes.sql` 进一步移除 5 个低价值二级索引（`name` / `subject` / `send_email` / `noone_id` / `type_name`），将 `user_id = 0` 单封邮件入库写入从 11 压降至 6 行写（清理 `DELETE` 计 1 行写）；同时收信入口默认静默丢弃 OpenAI 营销域（`email.openai.com`）与登录/2FA 变更纯通知邮件（不调 `setReject`，不写 D1，不影响管理员邮箱，可通过 `silent_drop_openai_noise = false` 关闭）。先部署新版 Worker 再执行迁移。
+`0002_drop_unused_email_indexes.sql` 进一步移除 5 个低价值二级索引（`name` / `subject` / `send_email` / `noone_id` / `type_name`），将 `user_id = 0` 单封邮件入库写入从 11 压降至 6 行写（清理 `DELETE` 计 1 行写）；同时收信入口默认静默丢弃 OpenAI 营销域（`email.openai.com`）与登录/2FA/换绑/改密/Passkey/定时任务等纯通知邮件（不调 `setReject`，不写 D1，不影响管理员邮箱，且含 6 位码/封号工单/Plus 开通确认/验证码关键词的标题绝对放行；可通过 `silent_drop_openai_noise = false` 关闭）。先部署新版 Worker 再执行迁移。
+
+`0003_drop_redundant_email_indexes.sql` 继续移除 2 个冗余全局索引（`idx_email_type_id` 与 `idx_email_type_create_time`，保留主键 `email_id` + `idx_email_create_time` + `idx_email_to_type_del_id`），将 `user_id = 0` 单封邮件入库写入从 6 压降至 **4 行写**（免费写入容量再提升 50%），并配合 Isolate 内存短缓存降低 90%+ KV 读；如需关闭 WebSocket 实时推送以省去 Durable Objects 请求，可在 `[vars]` 中设置 `ws_notify = false`。先部署新版 Worker 再执行迁移。
 
 ## 回滚
 
 如需退回使用旧索引的 Worker，先检查剩余写入额度。重建全量索引会产生写入。先恢复索引，再回滚 Worker。
 
 ```sh
+npx --no-install wrangler d1 execute mail --remote --file rollback/0003_drop_redundant_email_indexes.sql
 npx --no-install wrangler d1 execute mail --remote --file rollback/0002_drop_unused_email_indexes.sql
 npx --no-install wrangler d1 execute mail --remote --file rollback/0001_email_write_indexes.sql
 ```

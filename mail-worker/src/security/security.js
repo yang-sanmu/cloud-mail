@@ -6,6 +6,7 @@ import dayjs from 'dayjs';
 import userService from '../service/user-service';
 import permService from '../service/perm-service';
 import settingService from '../service/setting-service';
+import { verifyCachedPublicToken } from '../lib/public-key-cache';
 import { t } from '../i18n/i18n'
 import app from '../hono/hono';
 
@@ -105,9 +106,9 @@ app.use('*', async (c, next) => {
 
 	if (path.startsWith('/public')) {
 
-		const userPublicToken = await c.env.kv.get(KvConst.PUBLIC_KEY);
 		const publicToken = c.req.header(constant.TOKEN_HEADER);
-		if (publicToken !== userPublicToken) {
+		const valid = await verifyCachedPublicToken(c.env.kv, publicToken);
+		if (!valid) {
 			throw new BizError(t('publicTokenFail'), 401);
 		}
 		return await next();

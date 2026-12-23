@@ -13,9 +13,7 @@ beforeEach(async () => {
 		CREATE TABLE email (email_id INTEGER PRIMARY KEY, to_email TEXT, type INTEGER DEFAULT 0,
 			is_del INTEGER DEFAULT 0, create_time DATETIME, send_email TEXT, name TEXT, subject TEXT,
 			to_name TEXT, recipient TEXT, content TEXT, text TEXT);
-		CREATE INDEX idx_email_type_id ON email(type, email_id);
-		CREATE INDEX idx_email_type_create_time ON email(type, create_time);
-		CREATE INDEX idx_email_to_email_nocase ON email(to_email COLLATE NOCASE);
+		CREATE INDEX idx_email_create_time ON email(create_time);
 		INSERT INTO email (to_email,create_time) VALUES
 			('Box-1@example.test','2026-12-11 23:59:59'),
 			('box-1@example.test','2026-12-12 00:00:00'),
@@ -47,29 +45,58 @@ it('uses the composite index for case-insensitive exact addresses and preserves 
 	expect(plan).not.toContain('TEMP B-TREE');
 });
 
-it('keeps LIKE wildcards and includes the UTC lower bound', async () => {
+it('keeps LIKE wildcards bounded by idx_email_create_time even after ANALYZE on skewed tables', async () => {
+	// Populate enough historical wildcard rows + recent non-matching rows to expose planner traps.
+	const insert = db.prepare('INSERT INTO email (to_email, create_time) VALUES (?, ?)');
+	for (let i = 0; i < 200; i++) {
+		insert.run(`icloud-${i % 5}@example.test`, '2026-12-10 00:00:00');
+	}
+	for (let i = 0; i < 100; i++) {
+		insert.run(`direct-${i}@example.test`, '2026-12-12 01:00:00');
+	}
+	db.exec('ANALYZE');
+
 	const startTime = '2026-12-12 00:00:00';
 	const rows = await list({ toEmail: 'box-%@example.test', startTime });
 	expect(rows.map(row => row.emailId)).toEqual([3, 2]);
-	expect(plan).toContain('idx_email_type_create_time');
+	expect(plan).toContain('idx_email_create_time');
+	expect(plan).not.toContain('idx_email_to_type_del_id');
+	expect(plan).not.toContain('SCAN email');
+
 	expect((await list({ toEmail: 'box-_@example.test', timeSort: 'asc' })).map(row => row.emailId)).toEqual([1, 2]);
-	expect((await list({ startTime })).map(row => row.emailId)).toEqual([3, 2]);
+	expect((await list({ startTime, size: 2 })).map(row => row.emailId)).toEqual([303, 302]);
+	expect(plan).toContain('idx_email_create_time');
+	// afterEmailId=0 搭配 startTime 时仍走时间索引，避免从 rowid > 0 扫描全表
+	expect((await list({ toEmail: 'box-%@example.test', afterEmailId: 0, startTime })).map(row => row.emailId)).toEqual([3, 2]);
+	expect(plan).toContain('idx_email_create_time');
 });
 
 it('rejects invalid dates instead of silently dropping the time filter', async () => {
 	await expect(list({ startTime: '2026-02-30 12:00:00' })).rejects.toMatchObject({ code: 400 });
 });
 
-it('supports keyset pagination via afterEmailId and metadata-only includeBody=false', async () => {
+it('supports keyset pagination via afterEmailId (with or without wildcard toEmail) and metadata-only includeBody=false', async () => {
 	db.exec(`UPDATE email SET content = '<p>heavy html</p>', text = 'plain text body'`);
 	const rows = await list({ afterEmailId: 1, includeBody: false, timeSort: 'asc', size: 10 });
 	expect(rows.map(row => row.emailId)).toEqual([2, 3]);
-	expect(plan).toContain('idx_email_type_id');
+	expect(plan).toContain('INTEGER PRIMARY KEY');
 	expect(plan).not.toContain('TEMP B-TREE');
 	expect(rows[0]).not.toHaveProperty('content');
 	expect(rows[0]).not.toHaveProperty('text');
 	expect(rows[0]).toHaveProperty('toEmail', 'box-1@example.test');
 	expect(rows[0]).toHaveProperty('createTime', '2026-12-12 00:00:00');
+
+	const wildcardInc = await list({
+		toEmail: 'box-%@example.test',
+		afterEmailId: 1,
+		startTime: '2026-12-12 00:00:00',
+		timeSort: 'desc',
+		size: 10
+	});
+	expect(wildcardInc.map(row => row.emailId)).toEqual([3, 2]);
+	expect(plan).toContain('INTEGER PRIMARY KEY');
+	expect(plan).not.toContain('idx_email_to_type_del_id');
+	expect(plan).not.toContain('TEMP B-TREE');
 
 	const fullRows = await list({ afterEmailId: 2, timeSort: 'asc', size: 10 });
 	expect(fullRows.map(row => row.emailId)).toEqual([3]);

@@ -14,6 +14,7 @@ import { isDel, roleConst } from '../const/entity-const';
 import email from '../entity/email';
 import userService from './user-service';
 import KvConst from '../const/kv-const';
+import { invalidatePublicKeyCache } from '../lib/public-key-cache';
 
 const publicService = {
 
@@ -55,14 +56,33 @@ const publicService = {
 		num = (num - 1) * size;
 
 		let conditions = []
+		const hasStartTime = startTime != null && startTime !== '';
+		const hasAfterId = afterEmailId != null && afterEmailId !== '';
+		let parsedAfterId = null;
+		if (hasAfterId) {
+			const isValidType = typeof afterEmailId === 'number' || (typeof afterEmailId === 'string' && /^\d+$/.test(afterEmailId.trim()));
+			parsedAfterId = Number(afterEmailId);
+			if (!isValidType || !Number.isSafeInteger(parsedAfterId) || parsedAfterId < 0) {
+				throw new BizError('afterEmailId must be a non-negative integer', 400);
+			}
+		}
+		const hasPositiveAfterId = parsedAfterId !== null && parsedAfterId > 0;
+		const isWildcardTo = Boolean(toEmail && /[%_]/.test(toEmail));
+		const hasExactTo = Boolean(toEmail && !isWildcardTo);
 
 		if (toEmail) {
-			conditions.push(/[%_]/.test(toEmail)
-				? sql`${email.toEmail} COLLATE NOCASE LIKE ${toEmail}`
-				: sql`${email.toEmail} COLLATE NOCASE = ${toEmail}`)
+			if (isWildcardTo) {
+				// 通配 toEmail（如 icloud-%@domain）同时传了有效 afterEmailId 或 startTime 时，
+				// 用 SQLite 一元 + 禁掉 to_email 范围扫描，避免扫光全库历史转发记录。
+				conditions.push(hasPositiveAfterId || hasStartTime
+					? sql`(+${email.toEmail}) COLLATE NOCASE LIKE ${toEmail}`
+					: sql`${email.toEmail} COLLATE NOCASE LIKE ${toEmail}`);
+			} else {
+				conditions.push(sql`${email.toEmail} COLLATE NOCASE = ${toEmail}`);
+			}
 		}
 
-		if (startTime != null && startTime !== '') {
+		if (hasStartTime) {
 			// D1 CURRENT_TIMESTAMP 使用 UTC，保持列原样以便使用时间索引。
 			const iso = typeof startTime === 'string' ? startTime.replace(' ', 'T') + 'Z' : ''
 			const date = new Date(iso)
@@ -72,13 +92,10 @@ const publicService = {
 			conditions.push(gte(email.createTime, startTime))
 		}
 
-		if (afterEmailId != null && afterEmailId !== '') {
-			const isValidType = typeof afterEmailId === 'number' || (typeof afterEmailId === 'string' && /^\d+$/.test(afterEmailId.trim()));
-			const parsedAfterId = Number(afterEmailId);
-			if (!isValidType || !Number.isSafeInteger(parsedAfterId) || parsedAfterId < 0) {
-				throw new BizError('afterEmailId must be a non-negative integer', 400);
-			}
-			conditions.push(gt(email.emailId, parsedAfterId));
+		if (parsedAfterId !== null) {
+			conditions.push(parsedAfterId === 0 && hasStartTime && !hasExactTo
+				? sql`+${email.emailId} > ${parsedAfterId}`
+				: gt(email.emailId, parsedAfterId));
 		}
 
 		if (sendEmail) {
@@ -111,7 +128,11 @@ const publicService = {
 			query.where(and(...conditions))
 		}
 
-		if (timeSort === 'asc') {
+		// 仅凭 startTime（无精确 toEmail 且无正数 afterEmailId）时，用 +email_id 阻止 SQLite 退化为全表逆序主键扫描
+		const preferTimeIndex = hasStartTime && !hasPositiveAfterId && !hasExactTo;
+		if (preferTimeIndex) {
+			query.orderBy(timeSort === 'asc' ? sql`+${email.emailId} ASC` : sql`+${email.emailId} DESC`);
+		} else if (timeSort === 'asc') {
 			query.orderBy(asc(email.emailId));
 		} else {
 			query.orderBy(desc(email.emailId));
@@ -195,6 +216,7 @@ const publicService = {
 		const uuid = uuidv4();
 
 		await c.env.kv.put(KvConst.PUBLIC_KEY, uuid);
+		invalidatePublicKeyCache(c.env.kv);
 
 		return {token: uuid}
 	},

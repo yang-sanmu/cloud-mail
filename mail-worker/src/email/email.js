@@ -43,9 +43,42 @@ function extractRecipientHeaders(headers) {
 	return lines.join('\n').slice(0, 8192);
 }
 
+function normalizeDropSubject(subject) {
+	return String(subject || '')
+		.replace(/[\u2018\u2019\u02BC\uFF07]/g, "'")
+		.replace(/\s+/g, ' ')
+		.trim()
+		.toLowerCase();
+}
+
+function isOpenAiSender(fromLower) {
+	return (
+		fromLower.endsWith('@openai.com') ||
+		fromLower.endsWith('.openai.com') ||
+		/_at_(?:[a-z0-9_]+_)?openai_com_[^@]+@icloud\.com$/.test(fromLower)
+	);
+}
+
+// 绝对保底防线：含 6 位验证码、封号工单号、Plus 开通确认或验证码关键词的标题永不静默丢弃
+const NEVER_DROP_SUBJECT_PATTERNS = [
+	/(?<!\d)\d{6}(?!\d)/,
+	/\[c-[a-z0-9_-]{4,}\]/i,
+	/^chatgpt\s*[-–—:：]/i,
+	/(?:\b(?:code|otp|verif\w*|passcode)\b|代码|代碼|验证码|驗證碼|コード|認証|検証|코드|인증|код|c[oó]digo|codice|mã|รหัส|رمز)/i
+];
+
 const SILENT_DROP_OPENAI_SUBJECTS = new Set([
 	'new sign-in to your openai account',
-	'your multi-factor authentication settings have been changed'
+	'your multi-factor authentication settings have been changed',
+	'your chatgpt email address was changed',
+	"you can't change your email yet",
+	"you can't reset your password yet",
+	'a new security key or passkey was added to your account',
+	'password added',
+	'пароль добавлен',
+	'password changed',
+	'your password was changed',
+	'your openai password was changed'
 ]);
 
 export function shouldSilentDrop(fromAddress, subject, toEmail, env = {}) {
@@ -61,13 +94,19 @@ export function shouldSilentDrop(fromAddress, subject, toEmail, env = {}) {
 	if (!fromLower) {
 		return false;
 	}
+	const subjectLower = normalizeDropSubject(subject);
 	// OpenAI 营销/引导邮件域（含直投及 Apple Hide My Email 改写后的发件人）
 	if (fromLower.endsWith('@email.openai.com') || /_at_email_openai_com_[^@]+@icloud\.com$/.test(fromLower)) {
-		return true;
+		return !NEVER_DROP_SUBJECT_PATTERNS.some(re => re.test(subjectLower));
 	}
-	// OpenAI 登录/2FA 变更后的纯通知邮件（不含验证码），静默丢弃避免上游退信触发转发停用
-	const subjectLower = String(subject || '').trim().toLowerCase();
-	if (fromLower.includes('openai') && SILENT_DROP_OPENAI_SUBJECTS.has(subjectLower)) {
+	if (!isOpenAiSender(fromLower)) {
+		return false;
+	}
+	if (NEVER_DROP_SUBJECT_PATTERNS.some(re => re.test(subjectLower))) {
+		return false;
+	}
+	// OpenAI 登录/2FA/换绑/改密/Passkey/定时任务等纯通知邮件（不含验证码），静默丢弃避免上游退信触发转发停用
+	if (SILENT_DROP_OPENAI_SUBJECTS.has(subjectLower) || subjectLower.startsWith('[task update]')) {
 		return true;
 	}
 	return false;
