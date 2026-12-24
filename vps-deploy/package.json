@@ -1,0 +1,12 @@
+{
+  "name": "cloud-mail-vps",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "miniflare": "^5.20261208.1"
+  }
+}

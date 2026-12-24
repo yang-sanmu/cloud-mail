@@ -1,0 +1,14 @@
+{
+  "host": "127.0.0.1",
+  "port": 8787,
+  "persist_dir": "/var/lib/cloud-mail",
+  "domain": ["zhiaojiyun.com", "522eeff.tech"],
+  "admin": "admin@example.com",
+  "password": "CHANGE_ME_ADMIN_PASSWORD",
+  "jwt_secret": "CHANGE_ME_32_HEX_JWT_SECRET",
+  "ingest_secret": "CHANGE_ME_64_HEX_INGEST_SECRET",
+  "min_email_id": 100000,
+  "auto_clean_days": 7,
+  "no_recipient": 0,
+  "ws_notify": true
+}
