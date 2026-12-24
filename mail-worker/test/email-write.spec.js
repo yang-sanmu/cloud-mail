@@ -10,6 +10,8 @@ import accountService from '../src/service/account-service';
 import userService from '../src/service/user-service';
 import { verifyCachedPublicToken, invalidatePublicKeyCache } from '../src/lib/public-key-cache';
 import { notifyMailWs } from '../src/websocket/notify';
+import aiService from '../src/service/ai-service';
+import jwtUtils from '../src/utils/jwt-utils';
 
 // Use the D1 simulator bundled with the project's Wrangler, without a remote binding.
 const require = createRequire(import.meta.url);
@@ -99,6 +101,9 @@ it('silently drops OpenAI marketing and non-OTP notifications without rejecting 
 		{ from: 'noreply_at_tm_openai_com_5qfg9rd@icloud.com', subject: 'You can’t change your email yet' },
 		{ from: 'noreply@tm.openai.com', subject: "You can't reset your password yet" },
 		{ from: 'noreply@tm.openai.com', subject: 'A new security key or passkey was added to your account' },
+		{ from: 'noreply@tm.openai.com', subject: 'A password was added' },
+		{ from: 'noreply_at_tm_openai_com_hr9acjfejd8bjy_922y6057@icloud.com', subject: 'パスワードが追加されました' },
+		{ from: 'noreply@tm.openai.com', subject: 'Your password has been changed' },
 		{ from: 'noreply@tm.openai.com', subject: 'Пароль добавлен' },
 		{ from: 'noreply@tm.openai.com', subject: '[Task Update] 每五小时打招呼' }
 	];
@@ -244,4 +249,30 @@ it('caches setting and public token per KV namespace without leaking mutations a
 	const wsEnv = { ws: { getByName: () => ({ notify: notifySpy }) }, ws_notify: false };
 	notifyMailWs(wsEnv, null, { emailId: 1, accountId: 0, userId: 0 });
 	expect(notifySpy).not.toHaveBeenCalled();
+
+	// VPS 模式下未绑定 CF AI 时开启 aiCode 应静默返回空串，未传 JWT 时不打堆栈错误
+	expect(await aiService.extractCode({ env: {} }, { subject: 'Code 123456', text: '123456' }, { aiCode: 0 })).toBe('');
+	const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+	expect(await jwtUtils.verifyToken({ env: { jwt_secret: 'secret' } }, undefined)).toBeNull();
+	expect(logSpy).not.toHaveBeenCalled();
+});
+
+it('decodes multi-byte UTF-8 chunks across HTTP stream boundaries without corruption', async () => {
+	const rawBytes = new TextEncoder().encode(
+		'From: noreply@tm.openai.com\r\nTo: box@example.test\r\nSubject: =?UTF-8?B?5L2g55qE5Li05pe2IENoYXRHUFQg55m75b2V5Luj56CB?=\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n你的验证码是 654321'
+	);
+	// 故意在中文 UTF-8 字节中间切块，验证流式 TextDecoder 不产生 U+FFFD 乱码
+	const splitAt = rawBytes.length - 10;
+	const stream = new ReadableStream({
+		start(controller) {
+			controller.enqueue(rawBytes.slice(0, splitAt));
+			controller.enqueue(rawBytes.slice(splitAt));
+			controller.close();
+		}
+	});
+	await receive({ raw: stream, from: 'noreply@tm.openai.com', to: 'box@example.test', setReject: vi.fn() }, ctx.env, {});
+	const stored = await rows('SELECT text FROM email');
+	expect(stored).toHaveLength(1);
+	expect(stored[0].text).toContain('你的验证码是 654321');
+	expect(stored[0].text).not.toContain('\uFFFD');
 });

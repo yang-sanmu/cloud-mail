@@ -10,6 +10,6 @@ enabled = true
 [vars]
 # 指向你 AWS VPS 的 Cloudflare Tunnel 地址 + 内部入库路径
 VPS_INGEST_URL = "https://inbox.zhiaojiyun.com/_internal/email-ingest"
-INGEST_TIMEOUT_MS = "20000"
+INGEST_TIMEOUT_MS = "12000"
 
 # 敏感密钥 INGEST_SECRET 请使用 `npx wrangler secret put INGEST_SECRET` 写入，不要明文写进本文件

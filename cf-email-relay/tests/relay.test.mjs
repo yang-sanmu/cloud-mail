@@ -45,20 +45,24 @@ test('streams raw MIME email with secret and envelope headers to VPS ingest', as
 	assert.deepEqual(msg.rejected, []);
 });
 
-test('retries once on transient 502 and succeeds without losing mail', async () => {
+test('retries up to 3 attempts across transient 502/503 (survives VPS restart)', async () => {
 	let attempts = 0;
+	const delays = [];
 	const relay = createRelayHandler({
 		fetchImpl: async () => {
 			attempts += 1;
-			if (attempts === 1) return new Response('Bad Gateway', { status: 502 });
+			if (attempts <= 2) return new Response('Bad Gateway', { status: 502 });
 			return new Response(JSON.stringify({ ok: true }), { status: 200 });
 		},
-		sleepImpl: async () => {}
+		sleepImpl: async (ms) => {
+			delays.push(ms);
+		}
 	});
 
 	const msg = makeMessage('Subject: OTP\r\n\r\n654321');
 	await relay.email(msg, BASE_ENV);
-	assert.equal(attempts, 2);
+	assert.equal(attempts, 3);
+	assert.deepEqual(delays, [1000, 2500]);
 	assert.deepEqual(msg.rejected, []);
 });
 
@@ -78,7 +82,18 @@ test('forwards explicit 422 rejection to message.setReject without retrying', as
 	assert.deepEqual(msg.rejected, ['Message rejected']);
 });
 
-test('throws on persistent 500 so upstream SMTP queues retry instead of dropping mail', async () => {
+test('does not retry auth 401 and throws on persistent 500 so upstream SMTP queues retry', async () => {
+	let authAttempts = 0;
+	const authRelay = createRelayHandler({
+		fetchImpl: async () => {
+			authAttempts += 1;
+			return new Response('Unauthorized', { status: 401 });
+		},
+		sleepImpl: async () => {}
+	});
+	await assert.rejects(() => authRelay.email(makeMessage('Subject: OTP\r\n\r\n111222'), BASE_ENV), /HTTP 401/);
+	assert.equal(authAttempts, 1);
+
 	let attempts = 0;
 	const relay = createRelayHandler({
 		fetchImpl: async () => {
@@ -90,5 +105,5 @@ test('throws on persistent 500 so upstream SMTP queues retry instead of dropping
 
 	const msg = makeMessage('Subject: OTP\r\n\r\n999888');
 	await assert.rejects(() => relay.email(msg, BASE_ENV), /HTTP 500/);
-	assert.equal(attempts, 2);
+	assert.equal(attempts, 3);
 });

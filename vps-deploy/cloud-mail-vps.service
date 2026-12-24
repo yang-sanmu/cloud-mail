@@ -2,6 +2,7 @@
 Description=Cloud Mail Self-Hosted VPS Service (Miniflare / workerd)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -13,6 +14,12 @@ Environment=CLOUDMAIL_VPS_CONFIG=/etc/cloud-mail/config.json
 ExecStart=/opt/node22/bin/node /opt/cloud-mail/server.mjs
 Restart=always
 RestartSec=3
+KillMode=mixed
+TimeoutStopSec=15
+SuccessExitStatus=143
+OOMScoreAdjust=200
+MemoryHigh=500M
+MemoryMax=650M
 LimitNOFILE=65535
 NoNewPrivileges=true
 ProtectSystem=strict

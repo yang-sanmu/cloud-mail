@@ -5,11 +5,13 @@
  * (`POST /_internal/email-ingest`)，仅消耗 1 次 Worker 请求/封信：
  * - HTTP 200 -> 投递成功（含静默丢弃的 OpenAI 噪声）
  * - HTTP 422 -> VPS 主动拒收（黑名单/关闭收信），透传 message.setReject
- * - 网络错误 / 5xx -> 自动瞬时重试 1 次；仍失败则抛错，让发件方 SMTP 自动重投，确保不丢码
+ * - 网络错误 / 5xx -> 在总预算内按 [1s, 2.5s] 退避最多尝试 3 次（可无缝扛过 VPS 服务重启）；
+ *   仍失败则抛错，让发件方 SMTP 自动重投，确保不丢码
  */
 
-const DEFAULT_TIMEOUT_MS = 20_000;
-const RETRY_DELAY_MS = 800;
+const DEFAULT_TIMEOUT_MS = 12_000;
+const DEFAULT_TOTAL_BUDGET_MS = 25_000;
+const RETRY_DELAYS_MS = [1000, 2500];
 
 function sleep(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms));
@@ -41,7 +43,7 @@ async function postIngest(fetchImpl, { ingestUrl, secret, from, to, rawBytes, ti
 	}
 }
 
-export function createRelayHandler({ fetchImpl = fetch, sleepImpl = sleep } = {}) {
+export function createRelayHandler({ fetchImpl = fetch, sleepImpl = sleep, nowImpl = () => Date.now() } = {}) {
 	return {
 		async fetch(request) {
 			const url = new URL(request.url);
@@ -64,11 +66,25 @@ export function createRelayHandler({ fetchImpl = fetch, sleepImpl = sleep } = {}
 				throw new Error('VPS_INGEST_URL or INGEST_SECRET is not configured');
 			}
 
-			const timeoutMs = Math.max(5000, Math.min(28000, Number(env?.INGEST_TIMEOUT_MS || DEFAULT_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS));
+			const perAttemptTimeoutMs = Math.max(
+				4000,
+				Math.min(25000, Number(env?.INGEST_TIMEOUT_MS || DEFAULT_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS)
+			);
+			const totalBudgetMs = Math.max(
+				perAttemptTimeoutMs,
+				Math.min(28000, Number(env?.INGEST_TOTAL_BUDGET_MS || DEFAULT_TOTAL_BUDGET_MS) || DEFAULT_TOTAL_BUDGET_MS)
+			);
+			const deadline = nowImpl() + totalBudgetMs;
 			const rawBytes = await readRawBytes(message.raw);
+			const maxAttempts = RETRY_DELAYS_MS.length + 1;
 
 			let lastErr = null;
-			for (let attempt = 1; attempt <= 2; attempt++) {
+			for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+				const remainingMs = deadline - nowImpl();
+				if (attempt > 1 && remainingMs < 2000) {
+					break;
+				}
+				const timeoutMs = Math.max(2000, Math.min(perAttemptTimeoutMs, remainingMs));
 				try {
 					const resp = await postIngest(fetchImpl, {
 						ingestUrl,
@@ -95,7 +111,7 @@ export function createRelayHandler({ fetchImpl = fetch, sleepImpl = sleep } = {}
 						return;
 					}
 
-					// 400/401/403/404 属于配置或鉴权错误，直接抛错触发告警与 SMTP 软重试，不盲目二次重发
+					// 400/401/403/404 属于配置或鉴权错误，直接抛错触发告警与 SMTP 软重试，不盲目重发
 					if (resp.status >= 400 && resp.status < 500) {
 						throw new Error(`VPS ingest rejected with HTTP ${resp.status}`);
 					}
@@ -108,8 +124,12 @@ export function createRelayHandler({ fetchImpl = fetch, sleepImpl = sleep } = {}
 					lastErr = err;
 				}
 
-				if (attempt < 2) {
-					await sleepImpl(RETRY_DELAY_MS);
+				if (attempt < maxAttempts) {
+					const delay = RETRY_DELAYS_MS[attempt - 1];
+					if (deadline - nowImpl() <= delay + 2000) {
+						break;
+					}
+					await sleepImpl(delay);
 				}
 			}
 

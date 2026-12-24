@@ -75,10 +75,26 @@ const SILENT_DROP_OPENAI_SUBJECTS = new Set([
 	"you can't reset your password yet",
 	'a new security key or passkey was added to your account',
 	'password added',
+	'a password was added',
+	'已添加密码',
+	'パスワードが追加されました',
+	'비밀번호가 추가되었습니다',
 	'пароль добавлен',
+	'se agregó una contraseña',
+	'se añadió una contraseña',
+	'un mot de passe a été ajouté',
+	'ein passwort wurde hinzugefügt',
+	'uma senha foi adicionada',
 	'password changed',
+	'a password was changed',
 	'your password was changed',
-	'your openai password was changed'
+	'your password has been changed',
+	'your openai password was changed',
+	'已更改密码',
+	'パスワードが変更されました',
+	'비밀번호가 변경되었습니다',
+	'пароль изменен',
+	'пароль изменён'
 ]);
 
 export function shouldSilentDrop(fromAddress, subject, toEmail, env = {}) {
@@ -143,13 +159,15 @@ export async function email(message, env, ctx) {
 		}
 
 		const reader = message.raw.getReader();
+		const decoder = new TextDecoder();
 		let content = '';
 
 		while (true) {
 			const { done, value } = await reader.read();
 			if (done) break;
-			content += new TextDecoder().decode(value);
+			content += decoder.decode(value, { stream: true });
 		}
+		content += decoder.decode();
 
 		const email = await PostalMime.parse(content);
 

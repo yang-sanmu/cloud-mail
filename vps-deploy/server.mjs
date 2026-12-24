@@ -191,17 +191,26 @@ async function main() {
 
 	// 每小时触发一次 scheduled 任务（autoClean / completeReceiveAll / resetDaySendCount）
 	const cronIntervalMs = Math.max(60_000, Number(cfg.cron_interval_ms || 3600_000));
+	let cronRunning = false;
 	const cronTimer = setInterval(async () => {
+		if (cronRunning || shuttingDown) return;
+		cronRunning = true;
+		const startedAt = Date.now();
 		try {
 			const resp = await fetch(`${baseUrl}/_internal/cron`, {
 				method: 'POST',
-				headers: { 'X-Ingest-Secret': cfg.ingest_secret }
+				headers: { 'X-Ingest-Secret': cfg.ingest_secret },
+				signal: AbortSignal.timeout(60_000)
 			});
 			if (!resp.ok) {
 				console.error(`[cron] HTTP ${resp.status}: ${await resp.text()}`);
+			} else {
+				console.log(`[cron] completed in ${Date.now() - startedAt}ms`);
 			}
 		} catch (err) {
 			console.error('[cron] failed:', err?.message || err);
+		} finally {
+			cronRunning = false;
 		}
 	}, cronIntervalMs);
 	if (typeof cronTimer.unref === 'function') {
@@ -214,14 +223,25 @@ async function main() {
 		shuttingDown = true;
 		console.log(`[cloud-mail-vps] Received ${signal}, shutting down cleanly...`);
 		clearInterval(cronTimer);
+		const forceExit = setTimeout(() => {
+			console.error('[cloud-mail-vps] Graceful shutdown timed out, forcing exit');
+			process.exit(1);
+		}, 10_000);
+		if (typeof forceExit.unref === 'function') {
+			forceExit.unref();
+		}
 		try {
 			await mf.dispose();
 		} catch (err) {
 			console.error('[cloud-mail-vps] dispose error:', err);
 		}
+		clearTimeout(forceExit);
 		process.exit(0);
 	};
 
+	// 接管 Miniflare 内置 exit-hook 的立即 process.exit(143)，确保先刷盘关闭 workerd/SQLite 再返回 0
+	process.removeAllListeners('SIGTERM');
+	process.removeAllListeners('SIGINT');
 	process.on('SIGTERM', () => void shutdown('SIGTERM'));
 	process.on('SIGINT', () => void shutdown('SIGINT'));
 }
